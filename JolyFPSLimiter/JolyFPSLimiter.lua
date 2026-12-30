@@ -1,7 +1,7 @@
 -- Joly FPS Limiter: one draggable button that switches the FPS cap between limited (your maxFPS) and unlimited.
 -- Settings change only on a click. /jolyfps or /jolyfps config: open the settings. /jolyfps reset: put the button back in its default spot.
 local FALLBACK = 60
-local db, button, PanelRefresh, PanelRegister
+local db, button, PanelRefresh, PanelRegister, HotkeyActive
 
 local function Print(msg)
   if DEFAULT_CHAT_FRAME then DEFAULT_CHAT_FRAME:AddMessage("|cff5ed1deJoly FPS Limiter|r: " .. msg) end
@@ -196,6 +196,14 @@ local function CurrentCap()
   return SavedCap(false)
 end
 
+BINDING_HEADER_JOLYFPSLIMITER = "Joly FPS Limiter"
+BINDING_NAME_JOLYFPSLIMITER_TOGGLE = "Toggle FPS cap"
+function JolyFPSLimiter_Toggle(keystate)
+  if keystate == "up" then return end
+  if HotkeyActive and HotkeyActive() then return end
+  Toggle()
+end
+
 local panel, OpenPanel
 do
   local category, mode, syncing = nil, nil, false
@@ -253,6 +261,7 @@ do
     else
       panel.position:SetText("Button position: default")
     end
+    if panel.hotkeySync then panel.hotkeySync() end
     syncing = false
   end
 
@@ -398,6 +407,325 @@ do
     return s
   end
 
+  -- Hotkey: the game stores the key binding; nothing is assigned on login.
+  local HOTKEY = "JOLYFPSLIMITER_TOGGLE"
+  local MODIFIERS = { LSHIFT = true, RSHIFT = true, LCTRL = true, RCTRL = true,
+    LALT = true, RALT = true, LMETA = true, RMETA = true }
+  local capturing, waitingRelease, pending = false, nil, nil
+
+  local function Secret(v)
+    return issecretvalue and issecretvalue(v) or false
+  end
+
+  local function Combat()
+    return InCombatLockdown and InCombatLockdown() and true or false
+  end
+
+  local function HotkeyAPI()
+    return GetBindingKey and GetBindingAction and SetBinding and SaveBindings and GetCurrentBindingSet
+  end
+
+  local function Hotkeys()
+    local keys = {}
+    if GetBindingKey then
+      local ok, list = pcall(function() return { GetBindingKey(HOTKEY) } end)
+      if not ok then return keys, false end
+      for i = 1, table.maxn(list) do
+        local k = list[i]
+        if Secret(k) then return {}, false end
+        if type(k) == "string" and k ~= "" then keys[#keys + 1] = k end
+      end
+    end
+    return keys, true
+  end
+
+  local function ActionFor(key)
+    local ok, action = pcall(GetBindingAction, key)
+    if not ok or Secret(action) then return nil, false end
+    if action == nil or action == "" then return "", true end
+    if type(action) ~= "string" then return nil, false end
+    return action, true
+  end
+
+  local function ActionName(action)
+    local name = _G["BINDING_NAME_" .. action]
+    if action == HOTKEY then name = "Toggle FPS cap" end
+    if not Secret(name) and type(name) == "string" and name ~= "" then
+      return name .. " (" .. action .. ")"
+    end
+    return action
+  end
+
+  local function UpdateHotkey()
+    if not panel or not panel.hotkey then return end
+    if not GetBindingKey then
+      panel.hotkey:SetText("Hotkey: not available on this game client")
+    else
+      local keys = Hotkeys()
+      panel.hotkey:SetText("Hotkey: " .. (#keys > 0 and table.concat(keys, ", ") or "not set"))
+    end
+    panel.hotkeyReplace:SetShown(pending ~= nil)
+    panel.hotkeyCancel:SetShown(pending ~= nil)
+  end
+
+  local function Message(msg)
+    if panel and panel.hotkeyMessage then panel.hotkeyMessage:SetText(msg or "") end
+  end
+
+  local function ReleaseKeyboard()
+    capturing = false
+    waitingRelease = nil
+    local c = panel and panel.hotkeyCapture
+    if c then
+      if not Combat() and c.EnableKeyboard then c:EnableKeyboard(false) end
+      c:Hide()
+    end
+  end
+
+  local function StopHotkey()
+    pending = nil
+    local c = panel and panel.hotkeyCapture
+    if capturing or waitingRelease or (c and c.listening) then ReleaseKeyboard() end
+    if c then c.listening = nil end
+    capturing = false
+    waitingRelease = nil
+    UpdateHotkey()
+  end
+
+  local function Ready()
+    if not HotkeyAPI() then
+      Message("This game client can't change key bindings here.")
+      return false
+    end
+    if Combat() then
+      Message("Change the hotkey after combat. Nothing was changed.")
+      return false
+    end
+    return true
+  end
+
+  local function Save()
+    local ok = pcall(SaveBindings, GetCurrentBindingSet())
+    UpdateHotkey()
+    return ok
+  end
+
+  local function ApplyHotkey(key)
+    if not Ready() then pending = nil UpdateHotkey() return end
+    local previous, readable = Hotkeys()
+    local action, known = ActionFor(key)
+    if not readable or not known then
+      pending = nil
+      Message("The game couldn't read the current key bindings. Nothing was changed.")
+      UpdateHotkey()
+      return
+    end
+    if #previous == 1 and previous[1] == key and action == HOTKEY then
+      pending = nil
+      Message("Hotkey is already " .. key .. ".")
+      UpdateHotkey()
+      return
+    end
+
+    local ok, bound = pcall(SetBinding, key, HOTKEY)
+    local failed = not ok or not bound
+    local removed = {}
+    if not failed then
+      for _, k in ipairs(previous) do
+        if k ~= key then
+          local cleared, result = pcall(SetBinding, k, nil)
+          if cleared and result then
+            removed[#removed + 1] = k
+          else
+            failed = true
+            break
+          end
+        end
+      end
+    end
+    pending = nil
+    if failed then
+      if ok and bound then
+        if action ~= "" then pcall(SetBinding, key, action) else pcall(SetBinding, key, nil) end
+      end
+      for _, k in ipairs(removed) do pcall(SetBinding, k, HOTKEY) end
+      Message("The game did not accept that hotkey.")
+      UpdateHotkey()
+      return
+    end
+    if Save() then
+      Message("Hotkey saved: " .. key .. ".")
+    else
+      Message("The game did not save the hotkey. Try again.")
+    end
+  end
+
+  local function Captured(key)
+    if not Ready() then UpdateHotkey() return end
+    local action, known = ActionFor(key)
+    if not known then
+      Message("The game couldn't read the current key bindings. Nothing was changed.")
+      UpdateHotkey()
+      return
+    end
+    if action ~= "" and action ~= HOTKEY then
+      pending = { key = key, action = action }
+      Message(key .. " is already bound to " .. ActionName(action) .. ". Replace that binding?")
+      UpdateHotkey()
+      return
+    end
+    ApplyHotkey(key)
+  end
+
+  local function Chord(key)
+    local parts = {}
+    if IsAltKeyDown and IsAltKeyDown() then parts[#parts + 1] = "ALT" end
+    if IsControlKeyDown and IsControlKeyDown() then parts[#parts + 1] = "CTRL" end
+    if IsShiftKeyDown and IsShiftKeyDown() then parts[#parts + 1] = "SHIFT" end
+    if IsMetaKeyDown and IsMetaKeyDown() then parts[#parts + 1] = "META" end
+    parts[#parts + 1] = key
+    return table.concat(parts, "-")
+  end
+
+  local function FinishCapture(c, raw)
+    capturing = false
+    -- keep the same key press from reaching the game until it is released
+    waitingRelease = raw
+    c.elapsed = 0
+  end
+
+  local function EndRelease(c)
+    ReleaseKeyboard()
+    c.listening = nil
+  end
+
+  local function BuildHotkey()
+    panel.hotkey = Text(panel, 13, WHITE, 16, -394, 520)
+    panel.hotkeyMessage = Text(panel, 12, GOLD, 16, -450, 520)
+
+    local c = CreateFrame("Frame", nil, panel)
+    panel.hotkeyCapture = c
+    c:Hide()
+    c:SetSize(1, 1)
+    c:SetPoint("TOPLEFT", panel, "TOPLEFT", 0, 0)
+    c:SetFrameStrata("FULLSCREEN_DIALOG")
+    c.elapsed = 0
+
+    panel.hotkeySet = Action(110, "Set hotkey", 16, -416, function()
+      if capturing then
+        StopHotkey()
+        Message("Cancelled. The hotkey was not changed.")
+        return
+      end
+      StopHotkey()
+      if not Ready() then return end
+      if not (c.EnableKeyboard and c.SetPropagateKeyboardInput) then
+        Message("This game client can't capture a hotkey here. Use the game's Key Bindings menu.")
+        return
+      end
+      panel.cap.entry:ClearFocus()
+      panel.fallback.entry:ClearFocus()
+      c:Show()
+      c.listening = true
+      c:SetPropagateKeyboardInput(false)
+      c:EnableKeyboard(true)
+      capturing = true
+      Message("Press a key now, with Alt, Ctrl or Shift if you want. Escape cancels.")
+    end)
+
+    panel.hotkeyClear = Action(80, "Clear", 134, -416, function()
+      StopHotkey()
+      if not Ready() then return end
+      local keys, readable = Hotkeys()
+      if not readable then
+        Message("The game couldn't read the current key bindings. Nothing was changed.")
+        return
+      end
+      local failed = false
+      for _, k in ipairs(keys) do
+        local ok, result = pcall(SetBinding, k, nil)
+        if not ok or not result then failed = true end
+      end
+      if #keys > 0 and not Save() then failed = true end
+      UpdateHotkey()
+      Message(failed and "The game did not clear or save the hotkey." or "Hotkey cleared.")
+    end)
+
+    panel.hotkeyReplace = Action(100, "Replace", 234, -416, function()
+      local p = pending
+      if not p then return end
+      if Combat() then
+        StopHotkey()
+        Message("Change the hotkey after combat. Nothing was changed.")
+        return
+      end
+      if not Ready() then StopHotkey() return end
+      local action, known = ActionFor(p.key)
+      if not known then
+        StopHotkey()
+        Message("The game couldn't read the current key bindings. Nothing was changed.")
+        return
+      end
+      if action ~= p.action and action ~= "" and action ~= HOTKEY then
+        pending = { key = p.key, action = action }
+        Message(p.key .. " is already bound to " .. ActionName(action) .. ". Replace that binding?")
+        UpdateHotkey()
+        return
+      end
+      ApplyHotkey(p.key)
+    end)
+
+    panel.hotkeyCancel = Action(90, "Cancel", 342, -416, function()
+      StopHotkey()
+      Message("Cancelled. The hotkey was not changed.")
+    end)
+
+    c:SetScript("OnKeyDown", function(self, key)
+      if Secret(key) or type(key) ~= "string" then return end
+      if not capturing then
+        if waitingRelease and key ~= waitingRelease and not MODIFIERS[key] then EndRelease(self) end
+        return
+      end
+      if Combat() then
+        StopHotkey()
+        Message("Change the hotkey after combat. Nothing was changed.")
+        return
+      end
+      if MODIFIERS[key] or key == "" or key == "UNKNOWN" then return end
+      FinishCapture(self, key)
+      if key == "ESCAPE" then
+        pending = nil
+        Message("Cancelled. The hotkey was not changed.")
+        UpdateHotkey()
+        return
+      end
+      Captured(Chord(key))
+    end)
+    c:SetScript("OnKeyUp", function(self, key)
+      if Secret(key) or type(key) ~= "string" then return end
+      if not capturing and waitingRelease and key == waitingRelease then EndRelease(self) end
+    end)
+    c:SetScript("OnUpdate", function(self, elapsed)
+      if capturing or not waitingRelease then return end
+      if Secret(elapsed) or type(elapsed) ~= "number" then return end
+      self.elapsed = self.elapsed + elapsed
+      if self.elapsed >= 2 then EndRelease(self) end
+    end)
+
+    panel.hotkeySync = UpdateHotkey
+    panel.hotkeyStop = function(message)
+      local active = capturing or pending ~= nil
+      StopHotkey()
+      if message then
+        if active then Message(message) end
+      else
+        Message("")
+      end
+    end
+    UpdateHotkey()
+  end
+
+  HotkeyActive = function() return capturing or waitingRelease ~= nil end
   local function RegisterPanel()
     if panel or not db then return end
     local modern = type(Settings) == "table" and Settings.RegisterCanvasLayoutCategory
@@ -434,13 +762,15 @@ do
       ResetPosition()
       Refresh()
     end)
-    Text(panel, 11, MUTED, 16, -392, 520):SetText("Changes take effect right away. /jolyfps reset also puts the button back.")
+    BuildHotkey()
+    Text(panel, 11, MUTED, 16, -494, 520):SetText("Changes take effect right away. /jolyfps reset also puts the button back.")
 
     panel.refresh = SyncPanel
     panel:SetScript("OnShow", function()
       if db then Refresh() end
     end)
     panel:SetScript("OnHide", function()
+      if panel.hotkeyStop then panel.hotkeyStop() end
       panel.cap.dragging = nil
       panel.fallback.dragging = nil
     end)
@@ -488,6 +818,8 @@ end
 local events = CreateFrame("Frame")
 events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("CVAR_UPDATE")
+events:RegisterEvent("UPDATE_BINDINGS")
+events:RegisterEvent("PLAYER_REGEN_DISABLED")
 events:SetScript("OnEvent", function(self, event)
   if event == "PLAYER_LOGIN" then -- every addon and its saved variables are loaded by now
     Init()
@@ -496,6 +828,12 @@ events:SetScript("OnEvent", function(self, event)
     Refresh()
   elseif event == "CVAR_UPDATE" then
     if db then Refresh() end -- read only: follows changes made in the game's options
+  elseif event == "UPDATE_BINDINGS" then
+    if panel and panel.hotkeySync then panel.hotkeySync() end -- read only: follows the game's Key Bindings menu
+  elseif event == "PLAYER_REGEN_DISABLED" then
+    if panel and panel.hotkeyStop and (panel.hotkeyCapture.listening or panel.hotkeyReplace.shown) then
+      panel.hotkeyStop("Change the hotkey after combat. Nothing more was changed.")
+    end
   end
 end)
 

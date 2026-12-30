@@ -4,7 +4,7 @@ local fails = {}
 local function check(cond, what) if not cond then fails[#fails + 1] = what end end
 local dir = arg and arg[1] or "JolyFPSLimiter"
 
-local function Load(saved, old, legacy, cvars, api)
+local function Load(saved, old, legacy, cvars, api, withBindings)
   -- api is optional: the older tests run on a client with no settings API
   local w = { cvars = cvars or { useMaxFPS = "1", maxFPS = "14" }, writes = {}, printed = {}, frames = {} }
   local function Frame()
@@ -43,6 +43,14 @@ local function Load(saved, old, legacy, cvars, api)
       if not was and self.scripts.OnShow then self.scripts.OnShow(self) end
     end
     m.RegisterEvent = function(self, e) self.events[e] = true end
+    m.EnableKeyboard = function(self, v)
+      assert(not w.combat, "EnableKeyboard in combat")
+      self.keyboard = v
+    end
+    m.SetPropagateKeyboardInput = function(self, v)
+      assert(not w.combat, "SetPropagateKeyboardInput in combat")
+      self.propagate = v
+    end
     m.AddMessage = function(_, msg) w.printed[#w.printed + 1] = msg end
     return setmetatable(f, { __index = m })
   end
@@ -63,6 +71,31 @@ local function Load(saved, old, legacy, cvars, api)
   if legacy then env.GetCVar, env.SetCVar = get, set else env.C_CVar = { GetCVar = get, SetCVar = set } end
   if legacy then env.C_CVar = false end
   w.env = env
+  if withBindings then
+    w.bindings, w.bindWrites, w.savedBindings, w.mods, w.bindingSet = {}, {}, {}, {}, 2
+    env.GetBindingKey = function(action)
+      local keys = {}
+      for k, a in pairs(w.bindings) do if a == action then keys[#keys + 1] = k end end
+      table.sort(keys)
+      return unpack(keys)
+    end
+    env.GetBindingAction = function(k) return w.bindings[k] or "" end
+    env.SetBinding = function(k, action)
+      assert(not w.combat, "SetBinding in combat")
+      w.bindWrites[#w.bindWrites + 1] = { k, action }
+      if k == w.failKey then return nil end
+      w.bindings[k] = action
+      w.fire("UPDATE_BINDINGS")
+      return 1
+    end
+    env.GetCurrentBindingSet = function() return w.bindingSet end
+    env.SaveBindings = function(which) w.savedBindings[#w.savedBindings + 1] = which end
+    env.InCombatLockdown = function() return w.combat or false end
+    env.IsAltKeyDown = function() return w.mods.alt end
+    env.IsControlKeyDown = function() return w.mods.ctrl end
+    env.IsShiftKeyDown = function() return w.mods.shift end
+    env.IsMetaKeyDown = function() return w.mods.meta end
+  end
   w.registered, w.opened = 0, 0
   local function legacyAdd(p)
     assert(w.panel == p)
@@ -295,6 +328,129 @@ do
   zero.panel.cap.entry:SetText("30")
   zero.panel.cap.entry.scripts.OnEnterPressed(zero.panel.cap.entry)
   check(zero.cvars.maxFPS == "30" and zero.cvars.useMaxFPS == "0", "typing the remembered cap restores it only")
+end
+
+-- hotkeys: the game's key bindings, modern and legacy settings panels
+do
+  for _, api in ipairs({ "modern", "legacy" }) do
+    local saved = { shown = false, pos = { 10, 20 }, last = 14, fallback = 45, other = "keep" }
+    local t = Load(saved, nil, api == "legacy", nil, api, true)
+    local p, env = t.panel, t.env
+    local function ck(cond, what) check(cond, api .. " hotkey: " .. what) end
+    local function click(b) b.scripts.OnClick(b) end
+    local c = p.hotkeyCapture
+    local function down(k) c.scripts.OnKeyDown(c, k) end
+    local function up(k) c.scripts.OnKeyUp(c, k) end
+    local function press(k) down(k) up(k) end
+    local function cleared() t.mods = {} end
+
+    ck(env.BINDING_HEADER_JOLYFPSLIMITER == "Joly FPS Limiter", "header name")
+    ck(env.BINDING_NAME_JOLYFPSLIMITER_TOGGLE == "Toggle FPS cap", "binding name")
+    local fh = assert(io.open(dir .. "/Bindings.xml", "r"))
+    local xml = fh:read("*a")
+    fh:close()
+    ck(xml:find('<Binding name="JOLYFPSLIMITER_TOGGLE" header="JOLYFPSLIMITER"', 1, true) ~= nil, "Bindings.xml entry")
+    ck(not xml:find("default=", 1, true), "no default key")
+    local run = assert(loadstring(assert(xml:match("<!%[CDATA%[(.-)%]%]>"))))
+    local runEnv = setmetatable({}, { __index = env })
+    setfenv(run, runEnv)
+
+    t.slash("config")
+    ck(p.hotkey:GetText() == "Hotkey: not set", "initially not set")
+    ck(#t.bindWrites == 0 and #t.savedBindings == 0, "loading and opening change no bindings")
+    ck(not c.shown and not p.hotkeyReplace.shown, "not capturing or asking at first")
+
+    click(p.hotkeySet)
+    ck(c.shown and c.keyboard and c.propagate == false, "Set hotkey starts capturing")
+    t.mods.ctrl = true; down("LCTRL")
+    t.mods.shift = true; down("RSHIFT")
+    ck(#t.bindWrites == 0 and c.shown, "waits past modifier keys")
+    down("F8")
+    ck(t.bindings["CTRL-SHIFT-F8"] == "JOLYFPSLIMITER_TOGGLE", "captures modifiers with the key")
+    ck(p.hotkey:GetText() == "Hotkey: CTRL-SHIFT-F8", "shows the new key")
+    ck(#t.savedBindings == 1 and t.savedBindings[1] == 2, "saves to the current binding set")
+    down("F8")
+    ck(#t.bindWrites == 1 and c.shown, "a repeated key press is not captured again")
+    runEnv.keystate = "down"; run()
+    ck(#t.writes == 0, "the captured key doesn't also toggle")
+    up("F8")
+    cleared()
+    ck(not c.shown and not c.keyboard, "stops capturing after release")
+
+    runEnv.keystate = "down"; run()
+    ck(t.cvars.useMaxFPS == "0" and not p.limitedMark.shown and not t.button.shown, "hotkey toggles off with the button hidden")
+    runEnv.keystate = "up"; run()
+    ck(t.cvars.useMaxFPS == "0", "key release doesn't toggle")
+    runEnv.keystate = "down"; run()
+    ck(t.cvars.useMaxFPS == "1" and t.cvars.maxFPS == "14", "hotkey toggles on at the same cap")
+
+    local writes = #t.bindWrites
+    click(p.hotkeySet); press("ESCAPE")
+    ck(#t.bindWrites == writes and #t.savedBindings == 1 and not c.shown, "Escape cancels")
+    t.bindings = { ["CTRL-SHIFT-F8"] = "JOLYFPSLIMITER_TOGGLE", W = "MOVEFORWARD" }
+    t.fire("UPDATE_BINDINGS")
+    ck(p.hotkey:GetText() == "Hotkey: CTRL-SHIFT-F8", "follows changes in the game's Key Bindings menu")
+
+    local saves
+    writes = #t.bindWrites
+    saves = #t.savedBindings
+    click(p.hotkeySet); press("W")
+    ck(#t.bindWrites == writes and #t.savedBindings == saves, "conflict changes nothing before confirmation")
+    ck(t.bindings.W == "MOVEFORWARD" and p.hotkeyReplace.shown and p.hotkeyCancel.shown, "conflict asks for confirmation")
+    local msg = p.hotkeyMessage:GetText() or ""
+    ck(msg:find("W", 1, true) and msg:find("MOVEFORWARD", 1, true), "conflict names the existing action: " .. msg)
+    click(p.hotkeyCancel)
+    ck(t.bindings.W == "MOVEFORWARD" and #t.bindWrites == writes and not p.hotkeyReplace.shown, "cancel keeps the existing binding")
+
+    click(p.hotkeySet); press("W")
+    t.bindingSet = 1
+    click(p.hotkeyReplace)
+    ck(t.bindings.W == "JOLYFPSLIMITER_TOGGLE" and t.bindings["CTRL-SHIFT-F8"] == nil, "Replace moves the hotkey")
+    ck(t.savedBindings[#t.savedBindings] == 1, "saves account bindings when those are current")
+
+    click(p.hotkeySet)
+    t.mods = { alt = true, meta = true }
+    press("-")
+    cleared()
+    ck(t.bindings["ALT-META--"] == "JOLYFPSLIMITER_TOGGLE" and t.bindings.W == nil, "Alt and Meta and the minus key")
+
+    writes = #t.bindWrites
+    click(p.hotkeySet)
+    t.failKey = "F9"
+    press("F9")
+    t.failKey = nil
+    ck(t.bindings["ALT-META--"] == "JOLYFPSLIMITER_TOGGLE" and t.bindings.F9 == nil, "a refused key keeps the old hotkey")
+
+    writes = #t.bindWrites
+    click(p.hotkeySet)
+    p:Hide()
+    if p.scripts.OnHide then p.scripts.OnHide(p) end
+    ck(not c.shown and not c.keyboard and #t.bindWrites == writes, "closing the panel cancels")
+    t.slash("config")
+
+    click(p.hotkeySet)
+    t.combat = true
+    t.fire("PLAYER_REGEN_DISABLED")
+    ck(not c.shown, "starting combat cancels capture")
+    press("F10")
+    click(p.hotkeySet)
+    click(p.hotkeyClear)
+    ck(#t.bindWrites == writes and not c.shown, "no binding changes in combat")
+    t.combat = false
+    t.fire("PLAYER_REGEN_ENABLED")
+    ck(#t.bindWrites == writes, "leaving combat applies nothing automatically")
+
+    t.bindings.F7 = "JOLYFPSLIMITER_TOGGLE"
+    t.fire("UPDATE_BINDINGS")
+    saves = #t.savedBindings
+    click(p.hotkeyClear)
+    local left = 0
+    for _, action in pairs(t.bindings) do if action == "JOLYFPSLIMITER_TOGGLE" then left = left + 1 end end
+    ck(left == 0 and p.hotkey:GetText() == "Hotkey: not set", "Clear removes every key for this action")
+    ck(#t.savedBindings == saves + 1, "Clear saves")
+    ck(env.JolyFPSLimiterDB == saved and saved.other == "keep" and saved.fallback == 45
+      and saved.pos[1] == 10 and saved.shown == false, "existing saved settings stay")
+  end
 end
 
 -- JolyMod's old command only points to the new addon

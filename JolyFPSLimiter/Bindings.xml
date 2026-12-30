@@ -1,0 +1,5 @@
+<Bindings>
+  <Binding name="JOLYFPSLIMITER_TOGGLE" header="JOLYFPSLIMITER" category="ADDONS"><![CDATA[
+    if JolyFPSLimiter_Toggle then JolyFPSLimiter_Toggle(keystate) end
+  ]]></Binding>
+</Bindings>

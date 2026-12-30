@@ -24,10 +24,25 @@ The settings panel lets you:
 - Set a fallback FPS cap, which is 60 by default. It is used only when you turn the cap on and the game's FPS cap is 0 and no earlier cap is remembered.
 - Show or hide the on-screen button. If you hide it, type `/jolyfps` to open the settings again.
 - Reset the button position.
+- Set or clear a hotkey.
+
+## Hotkey
+
+No hotkey is set by default. To choose one:
+
+1. Type `/jolyfps` or `/jolyfps config`, or open Game Menu > Options > AddOns > Joly FPS Limiter.
+2. Under **Hotkey**, click **Set hotkey**.
+3. Press the key you want. Hold Alt, Ctrl or Shift at the same time to use a combination.
+
+The hotkey does the same thing as clicking the on-screen FPS button and works even when that button is hidden. Escape cancels while choosing a key, and **Clear** removes the hotkey.
+
+If the key is already used by another action, the panel shows that action. Click **Replace** to use the key for the FPS limiter, or **Cancel** to keep the existing binding. Hotkeys can't be changed during combat.
+
+You can also set **Toggle FPS cap** under **Joly FPS Limiter** in the game's Key Bindings menu. The addon never assigns or changes a hotkey by itself.
 
 The settings panel can't be opened during combat. Changes take effect right away.
 
-The addon only changes your FPS setting when you click the button or change a setting. Logging in doesn't change it.
+The addon only changes your FPS setting when you click the button, press your hotkey, or change a setting. Logging in doesn't change it.
 
 ## Running the tests
 
