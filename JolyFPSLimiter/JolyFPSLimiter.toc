@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: Joly FPS Limiter
+## Notes: One draggable button that switches the FPS cap between limited and unlimited.
+## Author: Joly & C
+## Version: 1.1.0
+## SavedVariables: JolyFPSLimiterDB
+## DefaultState: enabled
+
+JolyFPSLimiter.lua
