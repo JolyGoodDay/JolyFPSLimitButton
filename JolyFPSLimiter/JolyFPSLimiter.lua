@@ -2,6 +2,7 @@
 -- Settings change only on a click. /jolyfps or /jolyfps config: open the settings. /jolyfps reset: put the button back in its default spot.
 local FALLBACK = 60
 local db, button, PanelRefresh, PanelRegister, HotkeyActive
+local ActionBar = {}
 
 local function Print(msg)
   if DEFAULT_CHAT_FRAME then DEFAULT_CHAT_FRAME:AddMessage("|cff5ed1deJoly FPS Limiter|r: " .. msg) end
@@ -58,12 +59,26 @@ local function Limited()
   return use == "1" or use == "1.0", tonumber(Get("maxFPS"))
 end
 
+local ICON_LIMITED = { name = "INV_Misc_PocketWatch_01", id = 134376 }
+local ICON_UNLIMITED = { name = "Ability_Rogue_Sprint", id = 132307 }
+
+local function StateIcon(limited)
+  if limited then return ICON_LIMITED end
+  return ICON_UNLIMITED
+end
+
 local function Refresh()
   if not db then return end
   local limited, cap = Limited()
   local remembered = Positive(cap)
   if remembered and remembered > 0 then db.last = remembered end
+  if ActionBar.sync then ActionBar.sync(false) end
   if not button then return end
+  local icon = StateIcon(limited)
+  if button.icon and button.iconName ~= icon.name then
+    button.icon:SetTexture("Interface\\Icons\\" .. icon.name)
+    button.iconName = icon.name
+  end
   if not limited then
     button.text:SetText("Unlimited")
     button.text:SetTextColor(0.35, 0.9, 0.5)
@@ -122,7 +137,7 @@ end
 local function Build()
   if button then return end
   button = CreateFrame("Button", "JolyFPSLimiterButton", UIParent)
-  button:SetSize(92, 26)
+  button:SetSize(116, 26)
   button:SetFrameStrata("MEDIUM")
   button:SetClampedToScreen(true)
   button:SetMovable(true)
@@ -144,8 +159,14 @@ local function Build()
   text:SetShadowColor(0, 0, 0, 0.6)
   text:SetShadowOffset(1, -1)
   text:SetJustifyH("CENTER")
-  text:SetPoint("CENTER")
+  text:SetPoint("CENTER", button, "CENTER", 11, 0)
   button.text = text
+
+  local icon = button:CreateTexture(nil, "ARTWORK")
+  icon:SetSize(20, 20)
+  icon:SetPoint("LEFT", button, "LEFT", 3, 0)
+  icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+  button.icon = icon
 
   button:SetScript("OnMouseDown", function(self) self.moved = nil end)
   button:SetScript("OnDragStart", function(self) self:StartMoving() self.moved = true end)
@@ -204,6 +225,264 @@ function JolyFPSLimiter_Toggle(keystate)
   Toggle()
 end
 
+-- Action bar: a character macro on the cursor. Its name shows the live FPS, so find it by its body.
+do
+  local DEFAULT = "FPS Limit"
+  local TOGGLE = "JolyFPSLimiterToggleButton"
+  local BODY = "#showtooltip\n/click " .. TOGGLE
+  local trigger, ticker
+  local elapsed, syncing, known, pendingName = 0, false, false, false
+  local lastIcon = nil
+
+  local function Clean(v)
+    if issecretvalue and issecretvalue(v) then return nil end
+    return v
+  end
+
+  local function Busy()
+    return InCombatLockdown and InCombatLockdown() and true or false
+  end
+
+  local function Available()
+    return GetNumMacros and GetMacroInfo and CreateMacro and EditMacro and PickupMacro
+  end
+
+  local function Base()
+    local c = type(Constants) == "table" and Constants.MacroConsts or nil
+    local n = type(c) == "table" and Clean(c.MAX_ACCOUNT_MACROS) or Clean(MAX_ACCOUNT_MACROS)
+    if type(n) == "number" and n > 0 then return n end
+    return 120
+  end
+
+  local function Info(i)
+    local name, icon, body = GetMacroInfo(i)
+    return Clean(name), Clean(icon), Clean(body)
+  end
+
+  -- Names reorder the macro list, so always look up the character macro again.
+  local function Find()
+    if not (GetNumMacros and GetMacroInfo) then return nil end
+    local _, count = GetNumMacros()
+    count = Clean(count)
+    if type(count) ~= "number" then return nil end
+    local base = Base()
+    for i = base + 1, base + count do
+      local name, icon, body = Info(i)
+      if body == BODY then return i, name, icon end
+    end
+    return nil
+  end
+
+  local function Taken(want, own)
+    local global, count = GetNumMacros()
+    global, count = Clean(global), Clean(count)
+    local target = want:lower()
+    local function scan(first, n)
+      if type(n) ~= "number" then return false end
+      for i = first, first + n - 1 do
+        local name = Info(i)
+        if i ~= own and type(name) == "string" and name:lower() == target then return true end
+      end
+      return false
+    end
+    return scan(1, global) or scan(Base() + 1, count)
+  end
+
+  local function FPS()
+    if not GetFramerate then return nil end
+    local ok, v = pcall(GetFramerate)
+    if not ok then return nil end
+    v = Clean(v)
+    if type(v) ~= "number" or v ~= v or v < 0 or v == math.huge then return nil end
+    return tostring(math.floor(v + 0.5))
+  end
+
+  -- Keep other macros untouched, and avoid giving two macros the same name.
+  local function Unique(want, own)
+    if not Taken(want, own) then return want end
+    for n = 2, 99 do
+      local candidate = want .. " (" .. n .. ")"
+      if not Taken(candidate, own) then return candidate end
+    end
+    return want
+  end
+
+  local function DesiredName(own, current, sample)
+    if db.showFPS == false then
+      if current == DEFAULT then return DEFAULT end
+      return Unique(DEFAULT, own)
+    end
+    if not sample and not pendingName and type(current) == "string" then return current end
+    local fps = FPS()
+    if not fps then
+      return type(current) == "string" and current or Unique(DEFAULT, own)
+    end
+    -- keep an existing collision suffix while the same FPS is shown
+    if type(current) == "string" and (current == fps or current:match("^(%d+) %(%d+%)$") == fps) then
+      return current
+    end
+    return Unique(fps, own)
+  end
+
+  local function SameIcon(actual, want)
+    if actual == want.id then return true end
+    if type(actual) == "string" then
+      local a = actual:lower()
+      local n = want.name:lower()
+      return a == n or a == "interface\\icons\\" .. n or a == "interface/icons/" .. n
+    end
+    return false
+  end
+
+  local function Timer(on)
+    if not ticker then
+      if not on then return end
+      ticker = CreateFrame("Frame")
+      ticker:SetScript("OnUpdate", function(_, dt)
+        if issecretvalue and issecretvalue(dt) then return end
+        if type(dt) ~= "number" then return end
+        elapsed = elapsed + dt
+        if elapsed < 2 then return end
+        elapsed = 0
+        if not Busy() then ActionBar.sync(true) end
+      end)
+    end
+    ActionBar.tickerEnabled = on
+    ticker:SetShown(on)
+  end
+
+  local function SetTimer(exists)
+    local on = exists and (db.showFPS ~= false) or false
+    if (ActionBar.tickerEnabled or false) ~= on then
+      elapsed = 0
+      Timer(on)
+    end
+  end
+
+  function ActionBar.sync(sample)
+    if not db or syncing or not Available() or not trigger then return end
+    if Busy() then
+      if sample then pendingName = true end
+      return
+    end
+    syncing = true
+    local ok, err = pcall(function()
+      local i, name, icon = Find()
+      known = i ~= nil
+      SetTimer(known)
+      if not i then lastIcon = nil return end
+      local want = StateIcon(Limited())
+      local newName = DesiredName(i, name, sample)
+      pendingName = false
+      local changeIcon
+      if lastIcon == nil then
+        changeIcon = not SameIcon(icon, want)
+      else
+        changeIcon = lastIcon ~= want.name
+      end
+      local changeName = newName ~= name
+      if changeIcon or changeName then
+        EditMacro(i, changeName and newName or nil, changeIcon and want.name or nil, BODY)
+      end
+      lastIcon = want.name
+    end)
+    syncing = false
+    if not ok then ActionBar.error = err end
+    return ok
+  end
+
+  function ActionBar.optionChanged()
+    pendingName = true
+    ActionBar.sync(true)
+  end
+
+  function ActionBar.build()
+    if trigger then return end
+    -- invisible and not taking mouse input; works even when the on-screen button is hidden
+    trigger = CreateFrame("Button", TOGGLE, UIParent)
+    trigger:SetSize(1, 1)
+    trigger:SetPoint("CENTER", UIParent, "CENTER")
+    trigger:EnableMouse(false)
+    trigger:SetAlpha(0)
+    trigger:RegisterForClicks("LeftButtonUp")
+    trigger:SetScript("OnClick", function() Toggle() end)
+    ActionBar.sync(true)
+  end
+
+  function ActionBar.macrosChanged()
+    if not db or syncing or not trigger or Busy() or not Available() then return end
+    local i = Find()
+    if i and not known then
+      lastIcon = nil
+      ActionBar.sync(true)
+    elseif not i and known then
+      known = false
+      lastIcon = nil
+      SetTimer(false)
+    end
+  end
+
+  function ActionBar.combatEnded()
+    ActionBar.sync(true)
+  end
+
+  function ActionBar.pickup()
+    if not db then return end
+    if Busy() then
+      Print("put the FPS toggle on your action bar after combat.")
+      return
+    end
+    ActionBar.build()
+    if not Available() then
+      Print("this game client can't create macros here.")
+      return
+    end
+    if GetCursorInfo and Clean(GetCursorInfo()) ~= nil then
+      Print("clear your cursor first, then try again.")
+      return
+    end
+    local i = Find()
+    if i then
+      lastIcon = nil -- restore the current icon if it was changed by hand
+      ActionBar.sync(false)
+    else
+      local global, count = GetNumMacros()
+      count = Clean(count)
+      local c = type(Constants) == "table" and Constants.MacroConsts or nil
+      local max = type(c) == "table" and Clean(c.MAX_CHARACTER_MACROS) or Clean(MAX_CHARACTER_MACROS)
+      if type(max) ~= "number" then max = 18 end
+      if type(count) == "number" and count >= max then
+        Print("all character macro slots are full. Delete one you don't need and try again.")
+        return
+      end
+      pendingName = true
+      local name = DesiredName(nil, nil, true)
+      local want = StateIcon(Limited())
+      syncing = true
+      local ok = pcall(CreateMacro, name, want.name, BODY, true)
+      syncing = false
+      if not ok or not Find() then
+        Print("couldn't create the FPS macro. Check that a character macro slot is free.")
+        return
+      end
+      pendingName = false
+      lastIcon = want.name
+      ActionBar.sync(false)
+    end
+    i = Find()
+    if not i then
+      Print("couldn't find the FPS macro.")
+      return
+    end
+    local ok = pcall(PickupMacro, i)
+    if not ok then
+      Print("couldn't put the FPS macro on your cursor.")
+      return
+    end
+    Print("FPS toggle is on your cursor. Click an action bar slot to place it there.")
+  end
+end
+
 local panel, OpenPanel
 do
   local category, mode, syncing = nil, nil, false
@@ -236,6 +515,7 @@ do
     local available = Get("useMaxFPS") ~= nil
     panel.limitedMark:SetShown(limited)
     panel.shownMark:SetShown(db.shown ~= false)
+    if panel.fpsTextMark then panel.fpsTextMark:SetShown(db.showFPS ~= false) end
     if available then
       panel.status:SetText(limited and ("Now: limited to " .. CurrentCap() .. " FPS.") or "Now: unlimited.")
     else
@@ -763,7 +1043,15 @@ do
       Refresh()
     end)
     BuildHotkey()
-    Text(panel, 11, MUTED, 16, -494, 520):SetText("Changes take effect right away. /jolyfps reset also puts the button back.")
+    panel.actionBar = Action(180, "Put on action bar", 204, -354, function()
+      ActionBar.pickup()
+    end)
+    panel.fpsText, panel.fpsTextMark = Check("Show live FPS on the action bar button", -484, function()
+      db.showFPS = db.showFPS == false
+      ActionBar.optionChanged()
+    end)
+    Text(panel, 11, MUTED, 16, -516, 520):SetText("Put on action bar, or /jolyfps actionbar, picks up the toggle. Drop it on any action bar slot.")
+    Text(panel, 11, MUTED, 16, -540, 520):SetText("Changes take effect right away. /jolyfps reset also puts the button back.")
 
     panel.refresh = SyncPanel
     panel:SetScript("OnShow", function()
@@ -807,7 +1095,7 @@ do
       ok = pcall(InterfaceOptionsFrame_OpenToCategory, panel)
     end
     if not ok then
-      Print("/jolyfps config: open the settings  -  /jolyfps reset: put the button back in its default spot.")
+      Print("/jolyfps config: open the settings  -  /jolyfps actionbar: pick up the action bar button  -  /jolyfps reset: put the button back in its default spot.")
     end
   end
 
@@ -820,14 +1108,21 @@ events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("CVAR_UPDATE")
 events:RegisterEvent("UPDATE_BINDINGS")
 events:RegisterEvent("PLAYER_REGEN_DISABLED")
+events:RegisterEvent("PLAYER_REGEN_ENABLED")
+events:RegisterEvent("UPDATE_MACROS")
 events:SetScript("OnEvent", function(self, event)
   if event == "PLAYER_LOGIN" then -- every addon and its saved variables are loaded by now
     Init()
     Build()
+    ActionBar.build()
     PanelRegister()
     Refresh()
   elseif event == "CVAR_UPDATE" then
     if db then Refresh() end -- read only: follows changes made in the game's options
+  elseif event == "PLAYER_REGEN_ENABLED" then
+    if db then Refresh() ActionBar.combatEnded() end
+  elseif event == "UPDATE_MACROS" then
+    ActionBar.macrosChanged()
   elseif event == "UPDATE_BINDINGS" then
     if panel and panel.hotkeySync then panel.hotkeySync() end -- read only: follows the game's Key Bindings menu
   elseif event == "PLAYER_REGEN_DISABLED" then
@@ -845,9 +1140,11 @@ SlashCmdList.JOLYFPSLIMITER = function(msg)
     ResetPosition()
     PanelRefresh()
     Print("button back in its default spot.")
+  elseif arg == "actionbar" then
+    ActionBar.pickup()
   elseif arg == "" or arg == "config" or arg == "settings" then
     OpenPanel()
   else
-    Print("/jolyfps config: open the settings  -  /jolyfps reset: put the button back in its default spot.")
+    Print("/jolyfps config: open the settings  -  /jolyfps actionbar: pick up the action bar button  -  /jolyfps reset: put the button back in its default spot.")
   end
 end

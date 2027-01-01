@@ -4,7 +4,7 @@ local fails = {}
 local function check(cond, what) if not cond then fails[#fails + 1] = what end end
 local dir = arg and arg[1] or "JolyFPSLimiter"
 
-local function Load(saved, old, legacy, cvars, api, withBindings)
+local function Load(saved, old, legacy, cvars, api, withBindings, setup)
   -- api is optional: the older tests run on a client with no settings API
   local w = { cvars = cvars or { useMaxFPS = "1", maxFPS = "14" }, writes = {}, printed = {}, frames = {} }
   local function Frame()
@@ -14,7 +14,7 @@ local function Load(saved, old, legacy, cvars, api, withBindings)
       "RegisterForClicks", "RegisterForDrag", "SetAllPoints", "SetColorTexture", "SetTextColor", "StartMoving",
       "StopMovingOrSizing", "SetOwner", "AddLine", "SetWidth", "SetHeight", "SetJustifyH", "SetFont",
       "SetShadowColor", "SetShadowOffset", "SetOrientation", "SetValueStep", "SetObeyStepOnDrag",
-      "SetThumbTexture", "SetAutoFocus", "SetNumeric", "SetMaxLetters", "SetTextInsets" }) do m[k] = function() end end
+      "SetThumbTexture", "SetTexCoord", "SetAlpha", "EnableMouse", "SetAutoFocus", "SetNumeric", "SetMaxLetters", "SetTextInsets" }) do m[k] = function() end end
     m.SetScript = function(self, n, fn) self.scripts[n] = fn end
     m.SetShown = function(self, v) self.shown = v and true or false end
     m.Show = function(self) self.shown = true end
@@ -23,6 +23,7 @@ local function Load(saved, old, legacy, cvars, api, withBindings)
     m.SetPoint = function(self, ...) self.point = { ... } end
     m.GetText = function(self) return self.text_ end
     m.SetText = function(self, v) self.text_ = v end
+    m.SetTexture = function(self, v) self.texture = v end
     m.CreateTexture = function() return Frame() end
     m.CreateFontString = function() return Frame() end
     m.SetMinMaxValues = function(self, low, high) self.low, self.high = low, high end
@@ -58,6 +59,7 @@ local function Load(saved, old, legacy, cvars, api, withBindings)
   env.CreateFrame = function(kind, name)
     local f = Frame()
     w.frames[#w.frames + 1] = f
+    if name then w[name] = f end
     if kind == "Button" and name == "JolyFPSLimiterButton" then w.button = f end
     if name == "JolyFPSLimiterSettings" then w.panel = f end
     return f
@@ -143,6 +145,7 @@ local function Load(saved, old, legacy, cvars, api, withBindings)
     b.scripts.OnClick(b)
   end
   function w.slash(msg) env.SlashCmdList.JOLYFPSLIMITER(msg) end
+  if setup then setup(w, env) end
   local chunk = assert(loadfile(dir .. "/JolyFPSLimiter.lua"))
   setfenv(chunk, env)
   chunk("JolyFPSLimiter", {})
@@ -451,6 +454,224 @@ do
     ck(env.JolyFPSLimiterDB == saved and saved.other == "keep" and saved.fallback == 45
       and saved.pos[1] == 10 and saved.shown == false, "existing saved settings stay")
   end
+end
+
+-- action bar macro: character-specific, state icons, throttled live FPS
+do
+  local BODY = "#showtooltip\n/click JolyFPSLimiterToggleButton"
+  local LIMITED, UNLIMITED = "INV_Misc_PocketWatch_01", "Ability_Rogue_Sprint"
+  local ids = { [LIMITED] = 134376, [UNLIMITED] = 132307 }
+  local world
+
+  local function Start(saved, previous, api)
+    world = previous or { account = {}, char = {}, fps = 59.8, edits = 0, creates = 0, picks = {}, reads = 0 }
+    local m = world
+    local t = Load(saved, nil, false, nil, api or "modern", true, function(w, env)
+      local base = m.legacy and 36 or 120
+      if m.legacy then
+        env.MAX_ACCOUNT_MACROS = 36
+      else
+        env.Constants = { MacroConsts = { MAX_ACCOUNT_MACROS = 120, MAX_CHARACTER_MACROS = 18 } }
+      end
+      env.issecretvalue = function(v) return v ~= nil and v == m.secret end
+      env.GetFramerate = function() m.reads = m.reads + 1 return m.fps end
+      env.GetCursorInfo = function()
+        if m.cursor then return "macro", m.cursor end
+      end
+      env.GetNumMacros = function() return #m.account, #m.char end
+      local function at(i)
+        assert(type(i) == "number", "macros must be addressed by index")
+        if i >= 1 and i <= #m.account then return m.account[i] end
+        return m.char[i - base]
+      end
+      local function index(x)
+        for i, v in ipairs(m.char) do if v == x then return base + i end end
+      end
+      local function sort()
+        table.sort(m.char, function(a, b) return a.name < b.name end)
+      end
+      env.GetMacroInfo = function(i)
+        local x = at(i)
+        if x then return x.name, ids[x.icon] or x.icon, x.body end
+      end
+      env.CreateMacro = function(name, icon, body, perCharacter)
+        assert(not w.combat, "CreateMacro in combat")
+        assert(perCharacter == true, "must create a character macro")
+        assert(#name <= 16, "macro name too long")
+        local x = { name = name, icon = icon, body = body }
+        m.creates = m.creates + 1
+        m.char[#m.char + 1] = x
+        sort()
+        w.fire("UPDATE_MACROS")
+        return index(x)
+      end
+      env.EditMacro = function(i, name, icon, body)
+        assert(not w.combat, "EditMacro in combat")
+        assert(type(i) == "number" and i > base, "must edit a character macro")
+        local x = assert(at(i))
+        m.edits = m.edits + 1
+        if name then x.name = name end
+        if icon then x.icon = icon end
+        if body then x.body = body end
+        sort()
+        w.fire("UPDATE_MACROS")
+        return index(x)
+      end
+      env.PickupMacro = function(i)
+        assert(not w.combat, "PickupMacro in combat")
+        m.cursor = at(i)
+        m.picks[#m.picks + 1] = m.cursor
+      end
+    end)
+    return t
+  end
+  local function tick(t, dt)
+    for _, f in ipairs(t.frames) do
+      if f ~= t.panel.hotkeyCapture and f.shown and f.scripts.OnUpdate then f.scripts.OnUpdate(f, dt) end
+    end
+  end
+  local function find(m)
+    for _, x in ipairs(m.char) do if x.body == BODY then return x end end
+  end
+
+  local other = { name = "AAA", icon = "INV_Misc_QuestionMark", body = "/say hello" }
+  local saved = { shown = false, other = "keep" }
+  local t = Start(saved, { account = {}, char = { other }, fps = 59.8, edits = 0, creates = 0, picks = {}, reads = 0 })
+  local m = world
+  local function ck(c, what) check(c, "action bar: " .. what) end
+  ck(m.creates == 0 and m.reads == 0, "login creates no macro and starts no FPS polling")
+  ck(t.panel.fpsTextMark.shown, "live FPS is on by default")
+  ck(t.button.icon.texture == "Interface\\Icons\\" .. LIMITED, "on-screen limited icon")
+
+  t.panel.actionBar.scripts.OnClick(t.panel.actionBar)
+  local x = find(m)
+  ck(x ~= nil and m.creates == 1 and #m.account == 0, "settings button creates a character macro")
+  ck(x.name == "60" and x.icon == LIMITED, "macro starts with rounded FPS and limited icon")
+  ck(m.cursor == x, "macro is on the cursor")
+  ck(not x.body:find("/run", 1, true) and not x.body:find("/script", 1, true), "no script commands")
+  ck(saved.showFPS == nil and #t.writes == 0 and #t.bindWrites == 0, "creating changes no game setting or binding")
+
+  local picks = #m.picks
+  t.slash("actionbar")
+  ck(#m.picks == picks and m.cursor == x, "busy cursor is left alone")
+  m.cursor = nil
+
+  local trigger = t.JolyFPSLimiterToggleButton
+  local target = x.body:match("/click ([%w_]+)")
+  ck(target == "JolyFPSLimiterToggleButton" and trigger ~= nil, "macro clicks the named toggle")
+  trigger.scripts.OnClick(trigger, "LeftButton", false)
+  ck(t.cvars.useMaxFPS == "0" and not t.button.shown, "macro toggles while on-screen button is hidden")
+  ck(x.icon == UNLIMITED and t.button.icon.texture == "Interface\\Icons\\" .. UNLIMITED, "both icons show unlimited")
+  t.env.JolyFPSLimiter_Toggle("down")
+  ck(t.cvars.useMaxFPS == "1" and x.icon == LIMITED, "existing hotkey updates the icon too")
+
+  local edits, reads = m.edits, m.reads
+  m.fps = 29.6
+  tick(t, 0.5); tick(t, 1)
+  ck(m.edits == edits and m.reads == reads and x.name == "60", "no FPS update before two seconds")
+  t.fire("CVAR_UPDATE")
+  ck(x.name == "60", "other refreshes don't bypass the FPS throttle")
+  tick(t, 0.5)
+  ck(m.edits == edits + 1 and x.name == "30", "FPS updates after two seconds")
+
+  edits = m.edits
+  m.fps = 30.2
+  tick(t, 2)
+  ck(m.edits == edits, "unchanged rounded FPS writes nothing")
+
+  m.fps = 120
+  tick(t, 2)
+  ck(x.name == "120" and find(m) == x, "finds the macro after renaming reorders it")
+  t.slash("  ACTIONBAR ")
+  ck(m.creates == 1 and #m.char == 2 and m.cursor == x, "slash command reuses and picks up the same macro")
+  m.cursor = nil
+
+  t.combat = true
+  t.fire("PLAYER_REGEN_DISABLED")
+  edits = m.edits
+  m.fps = 20
+  trigger.scripts.OnClick(trigger, "LeftButton", false)
+  tick(t, 2)
+  picks = #m.picks
+  t.slash("actionbar")
+  ck(m.edits == edits and #m.picks == picks, "combat defers macro changes")
+  ck(t.button.icon.texture == "Interface\\Icons\\" .. UNLIMITED, "on-screen icon still changes in combat")
+  t.combat = false
+  t.fire("PLAYER_REGEN_ENABLED")
+  ck(x.icon == UNLIMITED and x.name == "20", "leaving combat catches up")
+  ck(#m.picks == picks, "leaving combat doesn't pick up a macro by itself")
+
+  local secret = {}
+  m.secret, m.fps = secret, secret
+  edits = m.edits
+  tick(t, 2)
+  ck(m.edits == edits and x.name == "20", "secret FPS is ignored")
+  m.fps = 75
+
+  t.panel.fpsText.scripts.OnClick(t.panel.fpsText)
+  ck(saved.showFPS == false and not t.panel.fpsTextMark.shown and x.name == "FPS Limit", "option turns FPS text off")
+  edits, reads = m.edits, m.reads
+  tick(t, 4)
+  ck(m.edits == edits and m.reads == reads, "disabled FPS text doesn't poll")
+  t.click()
+  ck(x.icon == LIMITED and x.name == "FPS Limit", "icons still change with FPS text off")
+
+  local again = Start(saved, m, "legacy")
+  ck(again.env.JolyFPSLimiterDB == saved and saved.other == "keep" and not again.panel.fpsTextMark.shown,
+    "reload keeps the disabled option")
+  ck(x.name == "FPS Limit" and m.creates == 1, "reload reuses the macro")
+  again.panel.fpsText.scripts.OnClick(again.panel.fpsText)
+  ck(saved.showFPS == true and x.name == "75", "turning FPS text back on shows current FPS")
+
+  -- deleting the macro stops updates and doesn't recreate it automatically
+  for i, v in ipairs(m.char) do if v == x then table.remove(m.char, i) break end end
+  again.fire("UPDATE_MACROS")
+  reads = m.reads
+  tick(again, 4)
+  ck(m.reads == reads and m.creates == 1 and not find(m), "deleted macro stays deleted")
+  ck(m.char[1] == other and other.name == "AAA" and other.body == "/say hello", "other macros untouched")
+  ck(#t.bindWrites == 0 and #again.bindWrites == 0, "action bar never sets bindings")
+
+  for _, c in ipairs(t.writes) do
+    ck(c:match("^useMaxFPS=") or c:match("^maxFPS="), "only FPS settings change")
+  end
+
+  -- unrelated macros with the same names are preserved; older index constants work
+  local unrelated = { name = "FPS Limit", icon = "INV_Misc_QuestionMark", body = "/say mine" }
+  local account = { name = "50", icon = "INV_Misc_QuestionMark", body = "/say account" }
+  local c = Start({ shown = true }, { legacy = true, account = { account }, char = { unrelated },
+    fps = 50, edits = 0, creates = 0, picks = {}, reads = 0 })
+  ck(world.char[1] == unrelated and c.panel.actionBar ~= nil, "collision setup")
+  c.slash("actionbar")
+  local own = find(world)
+  ck(own and own.name == "50 (2)" and world.cursor == own, "name collision creates a separate character macro")
+  c.env.JolyFPSLimiterDB.showFPS = false
+  c.panel.fpsText.scripts.OnClick(c.panel.fpsText)
+  c.panel.fpsText.scripts.OnClick(c.panel.fpsText)
+  ck(unrelated.body == "/say mine" and unrelated.name == "FPS Limit" and account.body == "/say account",
+    "colliding macros are not overwritten")
+
+  local full = {}
+  for i = 1, 18 do full[i] = { name = "Other " .. i, icon = LIMITED, body = "/say " .. i } end
+  local f = Start(nil, { account = {}, char = full, fps = 60, edits = 0, creates = 0, picks = {}, reads = 0 })
+  f.slash("actionbar")
+  ck(world.creates == 0 and #world.picks == 0 and #full == 18, "full character slots leave macros alone")
+  f.combat = true
+  f.slash("actionbar")
+  ck(world.creates == 0, "no macro created in combat")
+
+  -- a saved macro can arrive after login
+  local late = { account = {}, char = {}, fps = 44, edits = 0, creates = 0, picks = {}, reads = 0 }
+  local l = Start(nil, late)
+  local existing = { name = "10", icon = UNLIMITED, body = BODY }
+  late.char[1] = existing
+  l.fire("UPDATE_MACROS")
+  ck(existing.name == "44" and existing.icon == LIMITED, "macro loaded after login is updated")
+
+  local plain = Load(nil, nil, false, nil, "modern")
+  plain.slash("actionbar")
+  check(plain.printed[#plain.printed]:find("can't create macros", 1, true) ~= nil,
+    "action bar: missing macro API is reported")
 end
 
 -- JolyMod's old command only points to the new addon
